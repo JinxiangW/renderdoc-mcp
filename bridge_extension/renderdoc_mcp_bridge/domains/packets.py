@@ -229,6 +229,17 @@ class PacketServiceMixin:
             "state": self._fixed_function_state(eid),
         }
 
+        if kind == "Draw" and "D3D11" in packet["state"]["api"]:
+            for key, attribute in (
+                ("start_vertex", "vertexOffset"),
+                ("start_index", "indexOffset"),
+                ("base_vertex", "baseVertex"),
+                ("start_instance", "instanceOffset"),
+            ):
+                packet["counts"][key] = self._read_state_field(
+                    action, attribute, "packets.get_draw_packet.counts", int
+                )
+
         return {
             "ok": True,
             "mode": "summary",
@@ -687,6 +698,10 @@ class PacketServiceMixin:
             "blend": None,
             "depth": None,
             "rast": None,
+            "stencil": None,
+            "viewports": None,
+            "scissors": None,
+            "dsv": None,
         }
 
         def collect(controller):
@@ -752,14 +767,104 @@ class PacketServiceMixin:
                 self._warn_swallow("packets.fixed_function_state.depth_state", exc)
 
             try:
+                ds = d3d11.outputMerger.depthStencilState
+                context = "packets.fixed_function_state.stencil"
+                state["stencil"] = {
+                    "enabled": self._read_state_field(ds, "stencilEnable", context, bool),
+                    "front": None,
+                    "back": None,
+                }
+                for side, attribute in (("front", "frontFace"), ("back", "backFace")):
+                    face = self._read_state_field(ds, attribute, context)
+                    if face is None:
+                        continue
+                    state["stencil"][side] = {
+                        key: self._read_state_field(face, attr, context + "." + side, convert)
+                        for key, attr, convert in (
+                            ("func", "function", lambda x: str(x).split(".")[-1]),
+                            ("fail", "failOperation", lambda x: str(x).split(".")[-1]),
+                            ("depth_fail", "depthFailOperation", lambda x: str(x).split(".")[-1]),
+                            ("pass", "passOperation", lambda x: str(x).split(".")[-1]),
+                            ("ref", "reference", int),
+                            ("read_mask", "compareMask", int),
+                            ("write_mask", "writeMask", int),
+                        )
+                    }
+            except Exception as exc:
+                self._warn_swallow("packets.fixed_function_state.stencil", exc)
+
+            try:
                 rast = d3d11.rasterizer.state
                 state["rast"] = {
-                    "fill": str(rast.fillMode).split(".")[-1],
-                    "cull": str(rast.cullMode).split(".")[-1],
-                    "front_ccw": bool(rast.frontCCW),
+                    key: self._read_state_field(
+                        rast, attr, "packets.fixed_function_state.rasterizer_state", convert
+                    )
+                    for key, attr, convert in (
+                        ("fill", "fillMode", lambda x: str(x).split(".")[-1]),
+                        ("cull", "cullMode", lambda x: str(x).split(".")[-1]),
+                        ("front_ccw", "frontCCW", bool),
+                        ("depth_bias", "depthBias", int),
+                        ("depth_bias_clamp", "depthBiasClamp", float),
+                        ("slope_scaled_depth_bias", "slopeScaledDepthBias", float),
+                        ("depth_clip", "depthClip", bool),
+                        ("scissor_enabled", "scissorEnable", bool),
+                        ("multisample", "multisampleEnable", bool),
+                        ("antialiased_lines", "antialiasedLines", bool),
+                        ("forced_sample_count", "forcedSampleCount", int),
+                        ("conservative_rasterization", "conservativeRasterization", lambda x: str(x).split(".")[-1]),
+                    )
                 }
             except Exception as exc:
                 self._warn_swallow("packets.fixed_function_state.rasterizer_state", exc)
+
+            try:
+                state["viewports"] = [
+                    {
+                        key: self._read_state_field(
+                            viewport, attr, "packets.fixed_function_state.viewports[{}]".format(idx), float
+                        )
+                        for key, attr in (
+                            ("x", "x"), ("y", "y"), ("width", "width"), ("height", "height"),
+                            ("min_depth", "minDepth"), ("max_depth", "maxDepth"),
+                        )
+                    }
+                    for idx, viewport in enumerate(d3d11.rasterizer.viewports)
+                ]
+            except Exception as exc:
+                self._warn_swallow("packets.fixed_function_state.viewports", exc)
+
+            try:
+                state["scissors"] = [
+                    {
+                        key: self._read_state_field(
+                            scissor, attr, "packets.fixed_function_state.scissors[{}]".format(idx), convert
+                        )
+                        for key, attr, convert in (
+                            ("x", "x", int), ("y", "y", int),
+                            ("width", "width", int), ("height", "height", int),
+                            ("enabled", "enabled", bool),
+                        )
+                    }
+                    for idx, scissor in enumerate(d3d11.rasterizer.scissors)
+                ]
+            except Exception as exc:
+                self._warn_swallow("packets.fixed_function_state.scissors", exc)
+
+            try:
+                target = d3d11.outputMerger.depthTarget
+                state["dsv"] = {
+                    key: self._read_state_field(
+                        target, attr, "packets.fixed_function_state.dsv", convert
+                    )
+                    for key, attr, convert in (
+                        ("rid", "resource", str),
+                        ("fmt", "format", lambda x: str(x.Name())),
+                        ("mip", "firstMip", int),
+                        ("slice", "firstSlice", int),
+                    )
+                }
+            except Exception as exc:
+                self._warn_swallow("packets.fixed_function_state.dsv", exc)
 
         self.ctx.Replay().BlockInvoke(collect)
         return state

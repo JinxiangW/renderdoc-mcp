@@ -754,6 +754,40 @@ class ShaderServiceMixin(ShaderSupportMixin):
         record["type"] = type_summary
         return {key: val for key, val in record.items() if val is not None}
 
+    def _sampler_state(self, used):
+        context = "shader.collect_bindings.smp"
+        fields = (
+            ("address_u", "addressU", lambda x: str(x).split(".")[-1]),
+            ("address_v", "addressV", lambda x: str(x).split(".")[-1]),
+            ("address_w", "addressW", lambda x: str(x).split(".")[-1]),
+            ("compare_func", "compareFunction", lambda x: str(x).split(".")[-1]),
+            ("max_anisotropy", "maxAnisotropy", float),
+            ("min_lod", "minLOD", float),
+            ("max_lod", "maxLOD", float),
+            ("mip_lod_bias", "mipBias", float),
+            ("border_color", "borderColorValue", lambda x: [float(v) for v in x.floatValue]),
+        )
+        result = {key: None for key, _attr, _convert in fields}
+        result["filter"] = None
+        # v1.45 exposes sampler data through UsedDescriptor.sampler.
+        sampler = self._read_state_field(used, "sampler", context)
+        if sampler is None:
+            return result
+        for key, attr, convert in fields:
+            result[key] = self._read_state_field(sampler, attr, context, convert)
+        texture_filter = self._read_state_field(sampler, "filter", context)
+        if texture_filter is not None:
+            result["filter"] = {
+                key: self._read_state_field(
+                    texture_filter, attr, context + ".filter", lambda x: str(x).split(".")[-1]
+                )
+                for key, attr in (
+                    ("minify", "minify"), ("magnify", "magnify"),
+                    ("mip", "mip"), ("func", "filter"),
+                )
+            }
+        return result
+
     def _collect_shader_bindings(self, pipe, stage_enum, refl):
         bindings = {
             "srv": [],
@@ -821,14 +855,15 @@ class ShaderServiceMixin(ShaderSupportMixin):
             self._warn_swallow("shader.collect_bindings.cbv", exc)
 
         try:
+            is_d3d11 = self._read_state_field(
+                pipe, "IsCaptureD3D11", "shader.collect_bindings.smp", lambda fn: bool(fn())
+            )
             for smp in pipe.GetSamplers(stage_enum, False):
                 slot = self._binding_slot(smp)
-                bindings["smp"].append(
-                    {
-                        "slot": slot,
-                        "name": smp_names.get(slot, ""),
-                    }
-                )
+                info = {"slot": slot, "name": smp_names.get(slot, "")}
+                if is_d3d11:
+                    info.update(self._sampler_state(smp))
+                bindings["smp"].append(info)
         except Exception as exc:
             self._warn_swallow("shader.collect_bindings.smp", exc)
 
